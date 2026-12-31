@@ -69,6 +69,8 @@ void blendFill(HDC dc, const RECT& r, COLORREF colour, int alpha) {
 // ---------------------------------------------------------------- contents
 
 void Timeline::setMedia(double duration, const std::vector<std::string>& trackNames) {
+    onUp();
+    rowGain_.clear();
     duration_ = std::max(0.0, duration);
     trackNames_ = trackNames;
     segments_.clear();

@@ -1,3 +1,1 @@
-Video Editor Player
-Publication snapshot: 2026-10-23
-Windows x64
+1.1.0

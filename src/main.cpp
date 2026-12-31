@@ -256,11 +256,19 @@ private:
         if (!videoViewport_ || !videoHost_) return;
         // Clip by ancestry before moving the large rendering surface. There is
         // no intermediate frame in which it can cover the panel or transport.
-        SetWindowPos(videoViewport_, nullptr, canvas.left, canvas.top, roomW, roomH,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(videoHost_, nullptr, videoCanvas_.left - canvas.left,
-                     videoCanvas_.top - canvas.top, cw, ch,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+        auto place = [](HWND child, HWND parent, const RECT& wanted) {
+            RECT current{};
+            GetWindowRect(child, &current);
+            MapWindowPoints(HWND_DESKTOP, parent, reinterpret_cast<POINT*>(&current), 2);
+            if (!EqualRect(&current, &wanted))
+                SetWindowPos(child, nullptr, wanted.left, wanted.top,
+                             wanted.right - wanted.left, wanted.bottom - wanted.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+        };
+        place(videoViewport_, window_, canvas);
+        place(videoHost_, videoViewport_, {videoCanvas_.left - canvas.left,
+              videoCanvas_.top - canvas.top, videoCanvas_.left - canvas.left + cw,
+              videoCanvas_.top - canvas.top + ch});
         InvalidateRect(videoViewport_, nullptr, FALSE);
     }
     // The waves, the loudness figures and the export all read the file
@@ -270,6 +278,7 @@ private:
         std::vector<int> order;
         for (const vp::TrackInfo& t : audio_.tracks()) order.push_back(t.audioIndex);
         loudnessJob_.start(path_, order);
+        loudnessApplied_ = false;
         timeline_.setWaveforms({});
         wavesWanted_ = false;
         if (editorOpen_) buildPreviews(true);
@@ -300,19 +309,10 @@ private:
     double sheetBand(int which) const;
     void setSheetBand(int which, double value);
     void releaseBuffer() {
-        if (bufferDc_) {
-            SelectObject(bufferDc_, bufferOld_);
-            DeleteDC(bufferDc_);
-            bufferDc_ = nullptr;
-        }
-        if (buffer_) { DeleteObject(buffer_); buffer_ = nullptr; }
-        bufferSize_ = {0, 0};
+        backBuffer_.reset();
     }
 
-    HDC bufferDc_ = nullptr;
-    HBITMAP buffer_ = nullptr;
-    HGDIOBJ bufferOld_ = nullptr;
-    SIZE bufferSize_{0, 0};
+    BackBuffer backBuffer_;
     RECT paintClip_{0, 0, 1 << 20, 1 << 20};   // what this frame must cover
     void applyPan();
     void bumpRotate(int degrees);
@@ -398,7 +398,8 @@ private:
     bool isFull_ = false;
     bool editorOpen_ = false;
     bool looping_ = false;
-    RECT beforeFull_{};
+    WINDOWPLACEMENT beforeFull_{sizeof(WINDOWPLACEMENT)};
+    LONG_PTR beforeFullStyle_ = 0;
     float volume_level_ = 1.0f, volumeBeforeMute_ = 1.0f;
     int speedIndex_ = 5, fitIndex_ = 0, targetIndex_ = 3;
     int audioPresetIndex_ = -1, videoPresetIndex_ = -1;
@@ -406,7 +407,8 @@ private:
     int rotate_ = 0;
     bool flipH_ = false, flipV_ = false, portrait_ = false;
     double zoom_ = 1.0, panX_ = 0.0, panY_ = 0.0;
-    double fadeSignature_ = -1.0;   // what the fades were when last pushed
+    std::vector<vp::RowFades> appliedFades_;
+    double appliedFadeLo_ = -1.0, appliedFadeHi_ = -1.0;
     // The framing that is part of the film, as against zoom_/panX_/panY_ which
     // are only how it is being looked at here.
     double frameZoom_ = 1.0, framePanX_ = 0.0, framePanY_ = 0.0;
@@ -459,6 +461,10 @@ private:
     std::vector<float> gainBeforeEdit_;
     bool infoStale_ = true;
     bool wavesWanted_ = false, thumbsWanted_ = false;
+    bool loudnessApplied_ = false;
+    size_t thumbsReceived_ = 0;
+    DWORD metadataRefreshed_ = 0;
+    int previewsStatus_ = -1;
     double lastPositionSaved_ = 0.0;
 
     std::wstring osd_;
@@ -504,7 +510,7 @@ bool Player::create(HINSTANCE instance, const std::wstring& openThis) {
     cls.lpfnWndProc = &Player::proc;
     cls.hInstance = instance;
     cls.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    cls.hbrBackground = CreateSolidBrush(kBack);
+    cls.hbrBackground = static_cast<HBRUSH>(GetStockObject(NULL_BRUSH));
     cls.lpszClassName = L"VideoPlayerCppMain";
     RegisterClassExW(&cls);
 
@@ -522,7 +528,7 @@ bool Player::create(HINSTANCE instance, const std::wstring& openThis) {
     host.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     host.lpfnWndProc = &videoHostProc;
     host.hInstance = instance;
-    host.hbrBackground = CreateSolidBrush(RGB(0, 0, 0));
+    host.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     host.lpszClassName = L"VideoPlayerCppVideo";
     RegisterClassExW(&host);
     WNDCLASSEXW viewport = host;
@@ -597,12 +603,27 @@ bool Player::create(HINSTANCE instance, const std::wstring& openThis) {
 }
 
 void Player::open(const std::wstring& path) {
+    onUp(true);
+    if (GetCapture() == window_) ReleaseCapture();
     rememberPosition();
     waveJob_.cancel();
     thumbJob_.cancel();
     thumbJob_.clear();
     loudnessJob_.cancel();
     wavesWanted_ = thumbsWanted_ = false;
+    loudnessApplied_ = false;
+    thumbsReceived_ = 0;
+    pictureDueAt_ = captionsDueAt_ = sharpenDueAt_ = 0;
+    liveSegment_ = -2;
+    liveVideoSettings_ = {};
+    livePlaySpeed_ = -1.0;
+    liveClipPanX_ = liveClipPanY_ = 0.0;
+    appliedFades_.clear();
+    stageW_ = stageH_ = 0;
+    infoTop_.clear(); infoBottom_.clear();
+    infoStale_ = true;
+    projectPath_.clear();
+    audioPresetIndex_ = -1;
 
     std::string error;
     if (!audio_.open(path, &error)) {
@@ -648,23 +669,30 @@ void Player::open(const std::wstring& path) {
     }
     // A new file starts on the card again; the copy back is turned on
     // only once something actually needs to filter a frame.
+    video_.setProperty("hwdec", "auto");
     hwdecCopy_ = false;
     overrideTracks_.clear();       // seeded again from this file
     video_.loadFile(path);
-    video_.setPaused(false);
+    video_.setPaused(true);
     video_.setBaseSpeed(kSpeeds[speedIndex_]);
     audio_.setSpeed(kSpeeds[speedIndex_]);
     applyGeometry();
     applyVideoFilters();
 
     // Where it was left last time, if it was left anywhere worth returning to.
-    const double resume = vp::settings().positionFor(path);
+    const double resume = std::clamp(vp::settings().positionFor(path), 0.0, audio_.duration());
     audio_.seek(resume);
     if (resume > 0.0) {
-        video_.seek(resume);
+        video_.seek(resume + avOffset_);
         say(tr(L"Resuming at ") + formatTime(resume));
     }
+    lastPositionSaved_ = resume;
+    applyClipSettings(true);
+    applyFades(true);
     audio_.play();
+    video_.setPaused(false);
+    videoAsleep_ = false;
+    sleepVideo(IsIconic(window_) != FALSE);
 
     // Loudness is measured whatever the editor is doing: normalisation in the
     // export wants a real figure rather than the running estimate, and it costs
@@ -674,6 +702,7 @@ void Player::open(const std::wstring& path) {
         for (const vp::TrackInfo& t : audio_.tracks()) streams.push_back(t.audioIndex);
         loudnessJob_.start(path, streams);
     }
+    layout();
     if (editorOpen_) buildPreviews(false);
     captionsShown_ = false;
     refreshCaptions();
@@ -959,6 +988,7 @@ void Player::paintVideo(HDC dc) {
     // The letterbox. The picture's own window sits inside this and is
     // clipped away from it, so nothing is drawn twice.
     fill(dc, video, RGB(0x08, 0x09, 0x0c));
+    if (isFull_ || path_.empty()) return;
 
     // And a line round the canvas: everything inside it is the file that
     // will be written, everything outside is only the room it sits in. A
@@ -978,22 +1008,6 @@ void Player::paintVideo(HDC dc) {
     SelectObject(dc, op);
     DeleteObject(pen);
 
-    // Corners, so the canvas is legible even against a bright picture.
-    const int arm = 14;
-    auto corner = [&](int x, int y, int dx, int dy) {
-        RECT a{x, y, x + dx * arm, y + dy * 2};
-        RECT b{x, y, x + dx * 2, y + dy * arm};
-        if (a.left > a.right) std::swap(a.left, a.right);
-        if (a.top > a.bottom) std::swap(a.top, a.bottom);
-        if (b.left > b.right) std::swap(b.left, b.right);
-        if (b.top > b.bottom) std::swap(b.top, b.bottom);
-        fill(dc, a, kAccentLit);
-        fill(dc, b, kAccentLit);
-    };
-    corner(edge.left, edge.top, 1, 1);
-    corner(edge.right, edge.top, -1, 1);
-    corner(edge.left, edge.bottom, 1, -1);
-    corner(edge.right, edge.bottom, -1, -1);
     RestoreDC(dc, saved);
 }
 
@@ -1083,8 +1097,10 @@ void Player::paintPanel(HDC dc, const RECT& r) {
     // Where the first row is drawn has to be where the layout put its hit
     // rectangles, scroll and all, or a click lands on the row above.
     int y = tracksView_.top - trackScroll_;
-    paintTracks(dc, x, w, y);
-    paintPicture(dc, x, w, y);
+    RECT audioArea{x, 98, x + w, tracksView_.bottom};
+    RECT pictureArea{x, tracksView_.bottom, x + w, r.bottom};
+    if (RectVisible(dc, &audioArea)) paintTracks(dc, x, w, y);
+    if (RectVisible(dc, &pictureArea)) paintPicture(dc, x, w, y);
 
     if (!startupError_.empty()) {
         text(dc, {x, r.bottom - 40, x + w, r.bottom - 6}, widen(startupError_), kWarn,
@@ -1158,7 +1174,7 @@ void Player::paintTracks(HDC dc, int x, int w, int& y) {
 
         // The meter next to the switch, standing up, as it did before: it is
         // read at a glance and a vertical bar is what that shape means.
-        const float peak = c.peak.load();
+        const float peak = audio_.playing() ? c.peak.load() : 0.0f;
         // In decibels, like every meter anybody has used: full scale at the
         // top, fifty below it at the bottom. On amplitude a levelled track sat
         // a fifth of the way up and green, which said nothing.
@@ -1418,8 +1434,11 @@ void Player::paintEditorBar(HDC dc) {
     std::wstring previews = tr(L"Build previews");
     if (waveJob_.running() || thumbJob_.running()) {
         wchar_t s[48];
+        int progress = 0, jobs = 0;
+        if (waveJob_.running() || waveJob_.done()) { progress += waveJob_.progress(); ++jobs; }
+        if (thumbJob_.running() || thumbJob_.done()) { progress += thumbJob_.progress(); ++jobs; }
         _snwprintf_s(s, _TRUNCATE, tr(L"Previews %d %%"),
-                     std::min(waveJob_.progress(), thumbJob_.progress()));
+                     jobs ? progress / jobs : 0);
         previews = s;
     } else if (timeline_.hasWaveforms() || timeline_.hasThumbs()) {
         previews = tr(L"Rebuild previews");
@@ -1867,6 +1886,8 @@ void Player::onDown(POINT p) {
 }
 
 void Player::onMove(POINT p) {
+    if (p.x == mouse_.x && p.y == mouse_.y && drag_ == Drag::None && !pressedVideo_) return;
+    const POINT previousMouse = mouse_;
     // Movement distinguishes a pan from a click. Fullscreen ignores panning
     // while still preventing a completed drag from toggling playback.
     if (pressedVideo_ && !panning_) {
@@ -1950,7 +1971,18 @@ void Player::onMove(POINT p) {
             break;
         default: break;
     }
-    InvalidateRect(window_, nullptr, FALSE);
+    if (drag_ != Drag::None) InvalidateRect(window_, nullptr, FALSE);
+    else {
+        // Hover changes only controls; moving across the picture changes none.
+        const RECT video = videoArea();
+        if (!PtInRect(&video, p) || !PtInRect(&video, previousMouse)) {
+            RECT client{}; GetClientRect(window_, &client);
+            RECT controls{0, video.bottom, client.right, client.bottom};
+            RECT panel{video.right, 0, client.right, client.bottom};
+            InvalidateRect(window_, &controls, FALSE);
+            InvalidateRect(window_, &panel, FALSE);
+        }
+    }
 }
 
 void Player::onUp(bool cancelled) {
@@ -2011,9 +2043,14 @@ void Player::onWheel(int delta, POINT p) {
 }
 
 void Player::togglePlay() {
+    if (path_.empty() || audio_.duration() <= 0.0) return;
     const bool was = audio_.playing();
     if (was) { audio_.pause(); video_.setPaused(true); }
-    else     { audio_.play();  video_.setPaused(false); }
+    else {
+        if (audio_.position() >= timeline_.outHigh() - 1.0 / 48000)
+            seekTo(timeline_.outLow());
+        audio_.play(); video_.setPaused(false);
+    }
     say(was ? tr(L"Paused") : tr(L"Playing"));
 }
 
@@ -2350,17 +2387,18 @@ void Player::applyGeometry() {
 // tick rather than from every place a fade can move, because a fade moves under
 // a drag and this is one comparison of a few doubles.
 void Player::applyFades(bool force) {
-    double signature = timeline_.outLow() * 7.0 + timeline_.outHigh() * 13.0;
-    const int rows = timeline_.rowCount();
-    for (int row = 0; row < rows; ++row) {
-        const vp::RowFades& f = timeline_.fades(row);
-        signature += (f.in * 3.0 + f.out * 5.0 +
-                      (f.curve == vp::FadeCurve::Smooth ? 0.5 : 0.0)) * (row + 1);
-    }
-    if (!force && std::fabs(signature - fadeSignature_) < 1e-9) return;
-    fadeSignature_ = signature;
-
     const double lo = timeline_.outLow(), hi = timeline_.outHigh();
+    const int rows = timeline_.rowCount();
+    bool same = lo == appliedFadeLo_ && hi == appliedFadeHi_ && appliedFades_.size() == static_cast<size_t>(rows);
+    for (int row = 0; same && row < rows; ++row) {
+        const auto& a = appliedFades_[static_cast<size_t>(row)];
+        const auto& b = timeline_.fades(row);
+        same = a.in == b.in && a.out == b.out && a.curve == b.curve;
+    }
+    if (!force && same) return;
+    appliedFadeLo_ = lo; appliedFadeHi_ = hi;
+    appliedFades_.resize(static_cast<size_t>(rows));
+    for (int row = 0; row < rows; ++row) appliedFades_[static_cast<size_t>(row)] = timeline_.fades(row);
     for (size_t i = 0; i < audio_.tracks().size(); ++i) {
         const int row = timeline_.rowForTrack(static_cast<int>(i));
         const vp::RowFades& f = row < rows ? timeline_.fades(row) : timeline_.fades(0);
@@ -2600,6 +2638,7 @@ void Player::buildPreviews(bool force) {
     }
     if (wantThumbs && (force || !thumbsWanted_)) {
         thumbsWanted_ = true;
+        thumbsReceived_ = 0;
         timeline_.setThumbs({});
         thumbJob_.start(path_, audio_.duration(), 40);
     }
@@ -3353,7 +3392,9 @@ void Player::openSettings() {
             thumbJob_.clear();
             thumbsWanted_ = false;
             timeline_.setThumbs({});
+            thumbsReceived_ = 0;
         }
+        if (editorOpen_) buildPreviews(false);
     }
     layout();
     InvalidateRect(window_, nullptr, TRUE);
@@ -3389,7 +3430,8 @@ void Player::toggleFullscreen() {
     zoom_ = 1.0;
     panX_ = panY_ = 0.0;
     if (isFull_) {
-        GetWindowRect(window_, &beforeFull_);
+        GetWindowPlacement(window_, &beforeFull_);
+        beforeFullStyle_ = GetWindowLongPtrW(window_, GWL_STYLE);
         SetWindowLongPtrW(window_, GWL_STYLE, WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN);
         HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{sizeof(mi)};
@@ -3398,11 +3440,10 @@ void Player::toggleFullscreen() {
                      mi.rcMonitor.right - mi.rcMonitor.left,
                      mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED);
     } else {
-        SetWindowLongPtrW(window_, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN);
-        SetWindowPos(window_, nullptr, beforeFull_.left, beforeFull_.top,
-                     beforeFull_.right - beforeFull_.left,
-                     beforeFull_.bottom - beforeFull_.top,
-                     SWP_FRAMECHANGED | SWP_NOZORDER);
+        SetWindowLongPtrW(window_, GWL_STYLE, beforeFullStyle_);
+        SetWindowPlacement(window_, &beforeFull_);
+        SetWindowPos(window_, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     layout();
     InvalidateRect(window_, nullptr, TRUE);
@@ -3558,6 +3599,9 @@ void Player::onKey(WPARAM key) {
 // --------------------------------------------------------------------- tick
 
 void Player::tick() {
+    const DWORD now = GetTickCount();
+    const bool wasPlaying = audio_.playing();
+    bool panelsChanged = false;
     if (audio_.playing() && !videoAsleep_) {
         video_.followAudioClock(audio_.position() + avOffset_, true);
     }
@@ -3565,17 +3609,27 @@ void Player::tick() {
     applyFades();
 
     // ---- background work that has finished
-    if (loudnessJob_.done()) {
+    if (loudnessJob_.done() && !loudnessApplied_) {
         for (size_t i=0;i<audio_.tracks().size() && i<loudnessJob_.result().size();++i)
             audio_.controls(i).normaliseReference.store(loudnessJob_.result()[i]);
+        loudnessApplied_ = true;
+        panelsChanged = true;
     }
     if (waveJob_.done() && !timeline_.hasWaveforms()) {
         timeline_.setWaveforms(waveJob_.result());
         InvalidateRect(window_, nullptr, TRUE);
     }
-    if (thumbJob_.running() || (thumbJob_.done() && !timeline_.hasThumbs())) {
-        timeline_.setThumbs(thumbJob_.taken());
+    if (thumbJob_.count() != thumbsReceived_) {
+        auto thumbs = thumbJob_.taken();
+        thumbsReceived_ = thumbs.size();
+        timeline_.setThumbs(std::move(thumbs));
         if (editorOpen_) InvalidateRect(window_, nullptr, TRUE);
+    }
+    const int previewsStatus = waveJob_.progress() + 101 * thumbJob_.progress() +
+        (waveJob_.running() ? 20000 : 0) + (thumbJob_.running() ? 40000 : 0);
+    if (previewsStatus != previewsStatus_) {
+        previewsStatus_ = previewsStatus;
+        if (editorOpen_) InvalidateRect(window_, &editPreviews_.r, FALSE);
     }
 
     // ---- the cuts, honoured during playback
@@ -3649,34 +3703,33 @@ void Player::tick() {
     }
 
 
-    {
-        RECT actual{};
-        GetWindowRect(videoHost_, &actual);
-        MapWindowPoints(HWND_DESKTOP, window_, reinterpret_cast<POINT*>(&actual), 2);
-        if (actual.left != videoCanvas_.left || actual.top != videoCanvas_.top ||
-            actual.right != videoCanvas_.right || actual.bottom != videoCanvas_.bottom) {
-            placeCanvas();
-            InvalidateRect(window_, &videoStage_, FALSE);
+    // Synchronous mpv property reads are kept out of the per-frame UI path.
+    const bool refreshMetadata = !path_.empty() && !videoAsleep_ &&
+        (now - metadataRefreshed_ >= (stageW_ > 0 ? 500u : 100u));
+    if (refreshMetadata) {
+        metadataRefreshed_ = now;
+        const int displayW = video_.displayWidth(), displayH = video_.displayHeight();
+        if (displayW != stageW_ || displayH != stageH_) {
+            stageW_ = displayW;
+            stageH_ = displayH;
+            layout();
+            if (displayW > 0 && displayH > 0) {
+                applyVideoFilters();
+                if (!timeline_.texts().empty()) refreshCaptions();
+            }
+            InvalidateRect(window_, nullptr, FALSE);
         }
     }
 
-    const int displayW = video_.displayWidth(), displayH = video_.displayHeight();
-    if (displayW != stageW_ || displayH != stageH_) {
-        stageW_ = displayW;
-        stageH_ = displayH;
-        layout();
-        InvalidateRect(window_, nullptr, TRUE);
-    }
-
-    if (pictureDueAt_ != 0 && GetTickCount() >= pictureDueAt_) {
+    if (pictureDueAt_ != 0 && static_cast<LONG>(now - pictureDueAt_) >= 0) {
         pictureDueAt_ = 0;
         applyClipPicture();
     }
-    if (captionsDueAt_ != 0 && GetTickCount() >= captionsDueAt_) {
+    if (captionsDueAt_ != 0 && static_cast<LONG>(now - captionsDueAt_) >= 0) {
         captionsDueAt_ = 0;
         refreshCaptions();
     }
-    if (sharpenDueAt_ != 0 && GetTickCount() >= sharpenDueAt_) {
+    if (sharpenDueAt_ != 0 && static_cast<LONG>(now - sharpenDueAt_) >= 0) {
         sharpenDueAt_ = 0;
         applySharpen();
     }
@@ -3691,7 +3744,7 @@ void Player::tick() {
 
     // Rebuilt until the picture answers: hwdec settles a moment after the file
     // loads, so asking once and keeping the answer leaves it blank.
-    if (video_.width() > 0) {
+    if (refreshMetadata && video_.width() > 0) {
         const std::string hw = video_.hwdec();
         if (infoStale_ || !hw.empty()) {
             if (!hw.empty()) infoStale_ = false;
@@ -3701,6 +3754,7 @@ void Player::tick() {
                          video_.width(), video_.height(), video_.fps(),
                          formatTime(audio_.duration()).c_str(),
                          hw.empty() ? L"-" : widen(hw).c_str());
+            panelsChanged |= infoTop_ != top;
             infoTop_ = top;
 
             // The dropout count earns its place only when it is not zero, and
@@ -3718,27 +3772,28 @@ void Player::tick() {
                              static_cast<int>(audio_.tracks().size()),
                              audio_.outputLatency() * 1000.0);
             }
+            panelsChanged |= infoBottom_ != bottom;
             infoBottom_ = bottom;
         }
     }
 
     RECT client{};
     GetClientRect(window_, &client);
+    if (IsIconic(window_)) return;
+    const bool osdExpired = !osd_.empty() && static_cast<LONG>(now - osdUntil_) >= 0;
+    if (osdExpired) {
+        osd_.clear();
+        InvalidateRect(window_, &videoStage_, FALSE);
+    }
     if (isFull_) {
-        if (!osd_.empty() && GetTickCount() <= osdUntil_ + 200) {
-            InvalidateRect(window_, nullptr, FALSE);
-        }
         return;
     }
     const RECT video = videoArea();
-    RECT transport{0, video.bottom, client.right, client.bottom};
-    InvalidateRect(window_, &transport, FALSE);
+    RECT transport{0, video.bottom, video.right, client.bottom};
+    if (wasPlaying || audio_.playing()) InvalidateRect(window_, &transport, FALSE);
     RECT panel{client.right - kPanelWidth, 44, client.right, client.bottom};
-    InvalidateRect(window_, &panel, FALSE);
-    if (!osd_.empty() && GetTickCount() <= osdUntil_ + 200) {
-        RECT top{0, video.top, client.right - kPanelWidth, video.top + 100};
-        InvalidateRect(window_, &top, FALSE);
-    }
+    if (panelsChanged) InvalidateRect(window_, &panel, FALSE);
+    else if (wasPlaying || audio_.playing()) InvalidateRect(window_, &tracksView_, FALSE);
 }
 
 // ---------------------------------------------------------------- plumbing
@@ -3785,23 +3840,14 @@ LRESULT CALLBACK Player::proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 // The back buffer is kept between frames. Building a screen
                 // sized bitmap again for every mouse move was most of what
                 // made the panels feel heavy under the pointer.
-                if (!self->bufferDc_ || self->bufferSize_.cx != client.right ||
-                    self->bufferSize_.cy != client.bottom) {
-                    self->releaseBuffer();
-                    self->bufferDc_ = CreateCompatibleDC(dc);
-                    self->buffer_ = CreateCompatibleBitmap(dc, std::max(1L, client.right),
-                                                           std::max(1L, client.bottom));
-                    self->bufferOld_ = SelectObject(self->bufferDc_, self->buffer_);
-                    self->bufferSize_ = {client.right, client.bottom};
-                }
-                HDC mem = self->bufferDc_;
+                HDC mem = self->backBuffer_.acquire(dc, client.right, client.bottom);
                 ScopedDc drawing(mem);
                 IntersectClipRect(mem, ps.rcPaint.left, ps.rcPaint.top,
                                   ps.rcPaint.right, ps.rcPaint.bottom);
                 self->paintClip_ = ps.rcPaint;
                 fill(mem, ps.rcPaint, kBack);
                 self->paint(mem);
-                BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top,
+                if (mem != dc) BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top,
                        ps.rcPaint.right - ps.rcPaint.left,
                        ps.rcPaint.bottom - ps.rcPaint.top, mem, ps.rcPaint.left,
                        ps.rcPaint.top, SRCCOPY);

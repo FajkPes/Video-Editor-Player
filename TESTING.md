@@ -62,6 +62,14 @@ Test otevře vlastní okno přehrávače, vytvoří krátké testovací video a 
 - posouvání dlouhé časové osy a zachování vnořených ořezávacích oblastí GDI;
 - opakované zavření Nastavení a Renderu bez ukončení hlavní smyčky zpráv.
 
+Rozšířené kontroly navíc ověřují klid bez překreslování, opětovné přehrání od
+konce, reset rychlosti klipu mezi soubory, návrat do maximalizovaného okna,
+mazání starého rámečku při posunu a jeho skrytí v celé obrazovce. Kontrolují
+také zrušení analýzy do jedné sekundy, nepřebírání zrušených waveformů,
+uvolnění bitmap náhledů, grafické prostředky při opakovaném otevření oken,
+vrácení neuloženého jazyka po zavření Nastavení křížkem a odmítnutí
+poškozeného JSON včetně neplatných čísel, Unicode a nadměrného vnoření.
+
 Protokol je v `build/ui-probe.log`. Test neukládá své nastavení ani pozici
 testovacího videa. Doručení zpráv testuje přímo proti oknům Win32; fyzické
 kolečko a chování ovladače myši je vhodné ověřit ručně.

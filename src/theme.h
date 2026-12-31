@@ -25,6 +25,37 @@ struct ScopedDc {
     ScopedDc& operator=(const ScopedDc&) = delete;
 };
 
+// Persistent GDI storage; a failed allocation falls back to the paint DC.
+class BackBuffer {
+public:
+    ~BackBuffer() { reset(); }
+    HDC acquire(HDC target, int width, int height) {
+        if (dc_ && width == width_ && height == height_) return dc_;
+        reset();
+        if (width <= 0 || height <= 0) return target;
+        dc_ = CreateCompatibleDC(target);
+        bitmap_ = CreateCompatibleBitmap(target, width, height);
+        if (!dc_ || !bitmap_) { reset(); return target; }
+        old_ = SelectObject(dc_, bitmap_);
+        width_ = width; height_ = height;
+        return dc_;
+    }
+    void reset() {
+        if (dc_) { if (old_) SelectObject(dc_, old_); DeleteDC(dc_); }
+        if (bitmap_) DeleteObject(bitmap_);
+        dc_ = nullptr; bitmap_ = nullptr; old_ = nullptr;
+        width_ = height_ = 0;
+    }
+    BackBuffer() = default;
+    BackBuffer(const BackBuffer&) = delete;
+    BackBuffer& operator=(const BackBuffer&) = delete;
+private:
+    HDC dc_ = nullptr;
+    HBITMAP bitmap_ = nullptr;
+    HGDIOBJ old_ = nullptr;
+    int width_ = 0, height_ = 0;
+};
+
 // The palette of the version this replaces, value for value, so the two
 // programs look like the same program. bg / panel / panel_hi / border /
 // border_hi / text / muted / dim / accent / accent_dk / track.
@@ -65,23 +96,21 @@ struct Fonts {
 };
 
 inline void fill(HDC dc, const RECT& r, COLORREF colour) {
-    HBRUSH brush = CreateSolidBrush(colour);
-    FillRect(dc, &r, brush);
-    DeleteObject(brush);
+    const COLORREF old = SetDCBrushColor(dc, colour);
+    FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    SetDCBrushColor(dc, old);
 }
 
 inline void roundFill(HDC dc, const RECT& r, COLORREF colour, int radius) {
-    HBRUSH brush = CreateSolidBrush(colour);
-    HPEN pen = CreatePen(PS_NULL, 0, 0);
-    HGDIOBJ ob = SelectObject(dc, brush);
-    HGDIOBJ op = SelectObject(dc, pen);
+    const COLORREF oldColour = SetDCBrushColor(dc, colour);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(DC_BRUSH));
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
     // The ellipse is twice the corner radius, so `radius` here means the same
     // thing as border-radius did in the stylesheet of the old version.
     RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, radius * 2, radius * 2);
     SelectObject(dc, ob);
     SelectObject(dc, op);
-    DeleteObject(brush);
-    DeleteObject(pen);
+    SetDCBrushColor(dc, oldColour);
 }
 
 // A panel or a button: a fill and the one-pixel border every frame in the old

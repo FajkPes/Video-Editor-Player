@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -50,12 +52,13 @@ public:
         return kind_ == Kind::Bool || kind_ == Kind::Number ? number_ != 0.0 : fallback;
     }
     double asNumber(double fallback = 0.0) const {
-        return kind_ == Kind::Number || kind_ == Kind::Bool ? number_ : fallback;
+        return (kind_ == Kind::Number || kind_ == Kind::Bool) && std::isfinite(number_) ? number_ : fallback;
     }
     int asInt(int fallback = 0) const {
-        return kind_ == Kind::Number || kind_ == Kind::Bool
-                   ? static_cast<int>(number_ + (number_ < 0 ? -0.5 : 0.5))
-                   : fallback;
+        if ((kind_ != Kind::Number && kind_ != Kind::Bool) || !std::isfinite(number_)) return fallback;
+        const double rounded = std::round(number_);
+        if (rounded < std::numeric_limits<int>::min() || rounded > std::numeric_limits<int>::max()) return fallback;
+        return static_cast<int>(rounded);
     }
     std::string asString(const std::string& fallback = {}) const {
         return kind_ == Kind::String ? string_ : fallback;
@@ -137,6 +140,7 @@ inline void Value::write(std::ostringstream& out, int indent, int depth) const {
         case Kind::Null: out << "null"; break;
         case Kind::Bool: out << (number_ != 0.0 ? "true" : "false"); break;
         case Kind::Number: {
+            if (!std::isfinite(number_)) { out << "null"; break; }
             // %.10g rather than the default: it round-trips a double that came
             // from a slider without printing seventeen digits of noise.
             char buf[40];
@@ -184,6 +188,8 @@ public:
     Value parse() {
         skip();
         Value v = value();
+        skip();
+        if (at_ != text_.size()) failed_ = true;
         return failed_ ? Value{} : v;
     }
 
@@ -207,6 +213,14 @@ private:
     }
 
     Value value() {
+        if (depth_ >= 128) { failed_ = true; return {}; }
+        ++depth_;
+        Value v = readValue();
+        --depth_;
+        return v;
+    }
+
+    Value readValue() {
         skip();
         if (at_ >= text_.size()) { failed_ = true; return {}; }
         switch (text_[at_]) {
@@ -257,8 +271,9 @@ private:
         ++at_;  // opening quote
         while (at_ < text_.size() && text_[at_] != '"') {
             char c = text_[at_++];
+            if (static_cast<unsigned char>(c) < 0x20) { failed_ = true; return {}; }
             if (c != '\\') { out += c; continue; }
-            if (at_ >= text_.size()) break;
+            if (at_ >= text_.size()) { failed_ = true; return {}; }
             switch (text_[at_++]) {
                 case 'n': out += '\n'; break;
                 case 'r': out += '\r'; break;
@@ -266,45 +281,84 @@ private:
                 case 'b': out += '\b'; break;
                 case 'f': out += '\f'; break;
                 case 'u': {
-                    // Only the plane this program writes: escapes above 0x7f
-                    // come out as UTF-8, and a surrogate pair is left alone.
-                    if (at_ + 4 > text_.size()) { failed_ = true; break; }
-                    const unsigned code =
-                        static_cast<unsigned>(strtoul(text_.substr(at_, 4).c_str(), nullptr, 16));
-                    at_ += 4;
+                    unsigned code = hexCode();
+                    if (code >= 0xD800 && code <= 0xDBFF) {
+                        if (text_.compare(at_, 2, "\\u") != 0) { failed_ = true; return {}; }
+                        at_ += 2;
+                        const unsigned low = hexCode();
+                        if (low < 0xDC00 || low > 0xDFFF) { failed_ = true; return {}; }
+                        code = 0x10000 + ((code - 0xD800) << 10) + low - 0xDC00;
+                    } else if (code >= 0xDC00 && code <= 0xDFFF) { failed_ = true; return {}; }
+                    if (failed_) return {};
                     if (code < 0x80) {
                         out += static_cast<char>(code);
                     } else if (code < 0x800) {
                         out += static_cast<char>(0xC0 | (code >> 6));
                         out += static_cast<char>(0x80 | (code & 0x3F));
-                    } else {
+                    } else if (code < 0x10000) {
                         out += static_cast<char>(0xE0 | (code >> 12));
+                        out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+                        out += static_cast<char>(0x80 | (code & 0x3F));
+                    } else {
+                        out += static_cast<char>(0xF0 | (code >> 18));
+                        out += static_cast<char>(0x80 | ((code >> 12) & 0x3F));
                         out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
                         out += static_cast<char>(0x80 | (code & 0x3F));
                     }
                     break;
                 }
-                default: out += text_[at_ - 1];
+                case '"': out += '"'; break;
+                case '\\': out += '\\'; break;
+                case '/': out += '/'; break;
+                default: failed_ = true; return {};
             }
         }
         if (at_ < text_.size()) ++at_;  // closing quote
+        else failed_ = true;
         return out;
+    }
+
+    unsigned hexCode() {
+        unsigned code = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (at_ >= text_.size()) { failed_ = true; return 0; }
+            const char c = text_[at_++];
+            unsigned digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+            else { failed_ = true; return 0; }
+            code = (code << 4) | digit;
+        }
+        return code;
     }
 
     Value numberValue() {
         const size_t start = at_;
-        while (at_ < text_.size() && (isdigit(static_cast<unsigned char>(text_[at_])) ||
-                                      text_[at_] == '-' || text_[at_] == '+' ||
-                                      text_[at_] == '.' || text_[at_] == 'e' ||
-                                      text_[at_] == 'E')) {
+        auto digit = [&] { return at_ < text_.size() && text_[at_] >= '0' && text_[at_] <= '9'; };
+        if (at_ < text_.size() && text_[at_] == '-') ++at_;
+        if (!digit()) { failed_ = true; return {}; }
+        if (text_[at_] == '0') ++at_;
+        else while (digit()) ++at_;
+        if (at_ < text_.size() && text_[at_] == '.') {
             ++at_;
+            if (!digit()) { failed_ = true; return {}; }
+            while (digit()) ++at_;
         }
-        if (at_ == start) { failed_ = true; return {}; }
-        return Value{atof(text_.substr(start, at_ - start).c_str())};
+        if (at_ < text_.size() && (text_[at_] == 'e' || text_[at_] == 'E')) {
+            ++at_;
+            if (at_ < text_.size() && (text_[at_] == '+' || text_[at_] == '-')) ++at_;
+            if (!digit()) { failed_ = true; return {}; }
+            while (digit()) ++at_;
+        }
+        const double number = strtod(text_.substr(start, at_ - start).c_str(), nullptr);
+        if (!std::isfinite(number)) { failed_ = true; return {}; }
+        return Value{number};
     }
 
     const std::string& text_;
     size_t at_ = 0;
+    unsigned depth_ = 0;
     bool failed_ = false;
 };
 

@@ -30,7 +30,8 @@ const std::wstring& ffprobePath();
 
 // Runs a command with no console window and returns its exit code. `output`
 // collects both streams; pass null to discard them.
-int runHidden(const std::wstring& commandLine, std::string* output, DWORD timeoutMs);
+int runHidden(const std::wstring& commandLine, std::string* output, DWORD timeoutMs,
+              const std::atomic<bool>* cancel = nullptr);
 
 std::wstring quoteArgument(const std::wstring& s);
 
@@ -81,7 +82,7 @@ struct Thumb {
 
 class ThumbJob {
 public:
-    ~ThumbJob() { cancel(); }
+    ~ThumbJob() { cancel(); clear(); if (lockReady_) DeleteCriticalSection(&lock_); }
 
     void start(const std::wstring& path, double duration, int count);
     void cancel();
@@ -94,6 +95,7 @@ public:
     // Safe to read while the job runs: frames are appended under a lock and the
     // strip simply draws fewer of them until the rest arrive.
     std::vector<Thumb> taken() const;
+    size_t count() const;
 
 private:
     std::thread worker_;

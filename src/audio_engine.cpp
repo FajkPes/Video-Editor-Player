@@ -98,7 +98,7 @@ void AudioEngine::setClipEdits(const std::vector<Segment>& segments) {
 
 void AudioEngine::seek(double seconds) {
     std::lock_guard<std::mutex> lock(impl_->renderMutex);
-    if (seconds < 0.0) seconds = 0.0;
+    seconds = std::isfinite(seconds) ? std::clamp(seconds, 0.0, duration_) : 0.0;
     const int64_t frame = static_cast<int64_t>(seconds * kMixRate);
     impl_->playPos.store(frame, std::memory_order_relaxed);
     impl_->outputPosition.store(seconds, std::memory_order_relaxed);
@@ -254,6 +254,9 @@ void AudioEngine::close() {
     impl_->reader.Reset();
 
     impl_->streamIndex.clear();
+    impl_->decodeNotes.clear();
+    impl_->outputName.clear();
+    impl_->formatNote.clear();
     impl_->buffers.clear();
     tracks_.clear();
     controls_.clear();

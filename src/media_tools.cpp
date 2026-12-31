@@ -48,7 +48,8 @@ std::wstring quoteArgument(const std::wstring& s) {
     return L"\"" + s + L"\"";
 }
 
-int runHidden(const std::wstring& commandLine, std::string* output, DWORD timeoutMs) {
+int runHidden(const std::wstring& commandLine, std::string* output, DWORD timeoutMs,
+              const std::atomic<bool>* cancel) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE readEnd = nullptr, writeEnd = nullptr;
     if (!CreatePipe(&readEnd, &writeEnd, &sa, 1 << 16)) return -1;
@@ -81,7 +82,8 @@ int runHidden(const std::wstring& commandLine, std::string* output, DWORD timeou
     const ULONGLONG began = GetTickCount64();
     bool timedOut = false;
     for (;;) {
-        if (timeoutMs != INFINITE && GetTickCount64() - began >= timeoutMs) {
+        if ((cancel && cancel->load()) ||
+            (timeoutMs != INFINITE && GetTickCount64() - began >= timeoutMs)) {
             TerminateProcess(pi.hProcess, 1);
             timedOut = true;
             break;
@@ -120,6 +122,7 @@ namespace {
 struct Pipe {
     HANDLE read = nullptr;
     HANDLE process = nullptr;
+    ~Pipe() { close(); }
 
     bool open(const std::wstring& commandLine) {
         SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
@@ -155,10 +158,25 @@ struct Pipe {
         if (process) {
             if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
                 TerminateProcess(process, 1);
+                WaitForSingleObject(process, INFINITE);
             }
             CloseHandle(process);
             process = nullptr;
         }
+    }
+
+    // Never block in ReadFile while the UI is waiting for cancel().
+    bool readSome(void* buffer, DWORD bytes, DWORD& got, const std::atomic<bool>& stop) {
+        got = 0;
+        while (!stop.load()) {
+            DWORD available = 0;
+            if (!PeekNamedPipe(read, nullptr, 0, nullptr, &available, nullptr)) return false;
+            if (available) return ReadFile(read, buffer, std::min(bytes, available), &got, nullptr) && got;
+            if (WaitForSingleObject(process, 20) == WAIT_OBJECT_0) {
+                if (!PeekNamedPipe(read, nullptr, 0, nullptr, &available, nullptr) || !available) return false;
+            }
+        }
+        return false;
     }
 };
 
@@ -170,7 +188,7 @@ void WaveformJob::start(const std::wstring& path, const std::vector<int>& stream
                         double duration, int buckets) {
     cancel();
     const int trackCount = static_cast<int>(streams.size());
-    if (ffmpegPath().empty() || trackCount <= 0 || duration <= 0.0) return;
+    if (ffmpegPath().empty() || trackCount <= 0 || !std::isfinite(duration) || duration <= 0.0 || buckets <= 0) return;
 
     stop_.store(false);
     done_.store(false);
@@ -209,11 +227,7 @@ void WaveformJob::start(const std::wstring& path, const std::vector<int>& stream
             long long index = 0;
             const double perBucket = duration * kProbeRate / std::max(1, buckets);
             DWORD got = 0;
-            while (!stop_.load() &&
-                   ReadFile(pipe.read, chunk.data(),
-                            static_cast<DWORD>(chunk.size() * sizeof(int16_t)), &got,
-                            nullptr) &&
-                   got > 0) {
+            while (pipe.readSome(chunk.data(), static_cast<DWORD>(chunk.size() * sizeof(int16_t)), got, stop_)) {
                 const size_t samples = got / sizeof(int16_t);
                 for (size_t i = 0; i < samples; ++i, ++index) {
                     const size_t bucket = static_cast<size_t>(index / perBucket);
@@ -257,6 +271,9 @@ void WaveformJob::cancel() {
     stop_.store(true);
     if (worker_.joinable()) worker_.join();
     running_.store(false);
+    done_.store(false);
+    progress_.store(0);
+    result_.clear();
 }
 
 // ---------------------------------------------------------------- thumbnails
@@ -264,7 +281,7 @@ void WaveformJob::cancel() {
 void ThumbJob::start(const std::wstring& path, double duration, int count) {
     cancel();
     clear();
-    if (ffmpegPath().empty() || duration <= 0.0 || count <= 0) return;
+    if (ffmpegPath().empty() || !std::isfinite(duration) || duration <= 0.0 || count <= 0) return;
 
     if (!lockReady_) { InitializeCriticalSection(&lock_); lockReady_ = true; }
     stop_.store(false);
@@ -302,10 +319,8 @@ void ThumbJob::start(const std::wstring& path, double duration, int count) {
 
             size_t filled = 0;
             DWORD got = 0;
-            while (filled < bytes &&
-                   ReadFile(pipe.read, frame.data() + filled,
-                            static_cast<DWORD>(bytes - filled), &got, nullptr) &&
-                   got > 0) {
+            while (filled < bytes && pipe.readSome(frame.data() + filled,
+                   static_cast<DWORD>(bytes - filled), got, stop_)) {
                 filled += got;
             }
             pipe.close();
@@ -342,6 +357,7 @@ void ThumbJob::cancel() {
     stop_.store(true);
     if (worker_.joinable()) worker_.join();
     running_.store(false);
+    done_.store(false);
 }
 
 void ThumbJob::clear() {
@@ -362,6 +378,14 @@ std::vector<Thumb> ThumbJob::taken() const {
     std::vector<Thumb> copy = thumbs_;
     LeaveCriticalSection(&lock_);
     return copy;
+}
+
+size_t ThumbJob::count() const {
+    if (!lockReady_) return 0;
+    EnterCriticalSection(&lock_);
+    const size_t size = thumbs_.size();
+    LeaveCriticalSection(&lock_);
+    return size;
 }
 
 // ---------------------------------------------------------------- loudness
@@ -387,7 +411,9 @@ void LoudnessJob::start(const std::wstring& path, const std::vector<int>& stream
                          streams[static_cast<size_t>(track)]);
 
             std::string text;
-            runHidden(line, &text, 15 * 60 * 1000);
+            const int code = runHidden(line, &text, 15 * 60 * 1000, &stop_);
+            if (stop_.load()) break;
+            if (code != 0) continue;
 
             // The summary block at the end reports "I: -18.4 LUFS"; the last
             // such figure is the integrated one for the whole track.
@@ -406,6 +432,8 @@ void LoudnessJob::cancel() {
     stop_.store(true);
     if (worker_.joinable()) worker_.join();
     running_.store(false);
+    done_.store(false);
+    result_.clear();
 }
 
 }  // namespace vp

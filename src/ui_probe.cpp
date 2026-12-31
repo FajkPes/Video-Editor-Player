@@ -42,6 +42,14 @@ void CALLBACK closeModal(HWND, UINT, UINT_PTR id, DWORD) {
         }
     }
 }
+void CALLBACK changeSettingsThenClose(HWND, UINT, UINT_PTR id, DWORD) {
+    HWND modal = FindWindowW(L"VideoPlayerCppSettings", nullptr);
+    DWORD pid = 0; GetWindowThreadProcessId(modal, &pid);
+    if (!modal || pid != GetCurrentProcessId()) return;
+    KillTimer(nullptr, id);
+    SendMessageW(modal, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(360, 96));
+    SendMessageW(modal, WM_CLOSE, 0, 0);
+}
 void CALLBACK closeOverflowRender(HWND, UINT, UINT_PTR id, DWORD) {
     HWND modal=FindWindowW(L"VideoPlayerCppRender",nullptr);
     DWORD pid=0; GetWindowThreadProcessId(modal,&pid);
@@ -65,6 +73,25 @@ struct PlayerUiProbe {
         check(p.create(GetModuleHandleW(nullptr), L""), "create player");
         if (!p.window_) return 1;
         KillTimer(p.window_, 1);
+        p.osd_.clear();
+        UpdateWindow(p.window_);
+        p.tick();
+        UpdateWindow(p.window_);
+        p.tick();
+        check(!GetUpdateRect(p.window_, nullptr, FALSE), "idle empty player does not schedule repaints");
+        p.togglePlay();
+        check(!p.audio_.playing(), "empty player cannot enter playing state");
+        bool invalidJsonRejected = true;
+        for (const std::string bad : {"{\"x\":\"unfinished}", "{\"x\":1}garbage", "{\"x\":1e999}",
+                                      "{\"x\":01}", "{\"x\":1e}", "{\"x\":\"\\uZZZZ\"}"})
+            invalidJsonRejected &= !vp::json::parse(bad).isObject();
+        check(invalidJsonRejected, "damaged project JSON is rejected without partial recovery");
+        check(vp::json::parse("\"\\uD83D\\uDC3E\"").asString() == vp::toUtf8(L"\U0001F43E"),
+              "escaped emoji surrogate pairs decode as UTF-8");
+        check(vp::json::parse("1e100").asInt(42) == 42,
+              "out-of-range JSON integers use the fallback");
+        check(!vp::json::parse(std::string(256, '[') + "0" + std::string(256, ']')).isArray(),
+              "excessive JSON nesting is rejected");
         p.editorOpen_ = false;
         p.layout();
         check(p.video_.ready(), "load bundled libmpv");
@@ -122,6 +149,10 @@ struct PlayerUiProbe {
         p.audio_.pause();
         p.audio_.setMasterGain(0);
         p.video_.setPaused(true);
+        p.waveJob_.cancel(); p.thumbJob_.cancel(); p.loudnessJob_.cancel();
+        p.timeline_.setWaveforms({});
+        p.tick();
+        check(!p.timeline_.hasWaveforms(), "cancelled waveform job cannot republish stale results");
         check(waitFor([&] { return p.video_.width() > 0; }), "decode real test video");
         p.stageW_ = p.video_.displayWidth();
         p.stageH_ = p.video_.displayHeight();
@@ -164,6 +195,17 @@ struct PlayerUiProbe {
               p.videoCanvas_.right >= p.videoStage_.right && p.videoCanvas_.bottom >= p.videoStage_.bottom,
               "Fill covers the video viewport");
         p.fitIndex_ = 0; p.resetView();
+        p.zoom_ = .25; p.placeCanvas();
+        const POINT frameAt{p.videoCanvas_.left - 2, (p.videoCanvas_.top + p.videoCanvas_.bottom) / 2};
+        p.paintVideo(mem);
+        check(GetPixel(mem, frameAt.x, frameAt.y) == kLineHot,
+              "zoom frame follows the actual canvas edge");
+        p.panX_ = .4; p.placeCanvas(); p.paintVideo(mem);
+        check(GetPixel(mem, frameAt.x, frameAt.y) == RGB(0x08, 0x09, 0x0c),
+              "panning clears the old zoom frame without leaving trails");
+        check(GetPixel(mem, p.videoStage_.right + 1, frameAt.y) != kLineHot,
+              "zoom frame drawing is clipped before the control panel");
+        p.resetView();
         POINT wheelAt{p.videoStage_.right / 2, p.videoStage_.bottom / 2};
         // Hit-test our own hierarchy so another foreground app cannot change
         // the result of this regression test.
@@ -208,11 +250,34 @@ struct PlayerUiProbe {
         p.toggleFullscreen();
         check((GetWindowLongPtrW(p.window_, GWL_STYLE) & WS_CLIPCHILDREN) != 0,
               "fullscreen preserves child clipping");
+        p.paintVideo(mem);
+        check(GetPixel(mem, 1, p.videoStage_.bottom / 2) == RGB(0x08, 0x09, 0x0c),
+              "fullscreen does not draw the editor canvas frame");
         p.onDown({100, 100}); p.onMove({200, 200}); p.onUp(true);
         check(p.panX_ == 0 && p.panY_ == 0, "fullscreen cannot accidentally pan video");
         p.toggleFullscreen();
         check((GetWindowLongPtrW(p.window_, GWL_STYLE) & WS_CLIPCHILDREN) != 0,
               "leaving fullscreen preserves child clipping");
+        ShowWindow(p.window_, SW_MAXIMIZE);
+        p.toggleFullscreen(); p.toggleFullscreen();
+        check(IsZoomed(p.window_) != FALSE, "fullscreen restores a maximized window");
+        ShowWindow(p.window_, SW_RESTORE);
+
+        p.audio_.seek(p.audio_.duration());
+        p.audio_.pause();
+        p.togglePlay();
+        check(p.audio_.playing() && p.audio_.position() < .2,
+              "play at end restarts playback");
+        p.audio_.pause(); p.video_.setPaused(true);
+
+        p.timeline_.clipVideo(0).set = true;
+        p.timeline_.clipVideo(0).speed = 2;
+        p.audio_.seek(.5); p.applyClipSettings(true);
+        p.open(source);
+        p.audio_.pause(); p.video_.setPaused(true);
+        check(p.liveSegment_ == 0 && std::abs(p.livePlaySpeed_ - kSpeeds[p.speedIndex_]) < 1e-6,
+              "opening another file resets previous clip speed and cached settings");
+        p.waveJob_.cancel(); p.thumbJob_.cancel(); p.loudnessJob_.cancel();
 
         p.expanded_.assign(12, 1);
         p.trackScroll_ = 10000;
@@ -253,7 +318,8 @@ struct PlayerUiProbe {
         SelectClipRgn(mem, nullptr);
         check(GetPixel(mem, 1, 1) == RGB(255, 0, 255), "timeline drawing stays inside viewport");
 
-        for (int i = 0; i < 2; ++i) {
+        const DWORD gdiBefore = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        for (int i = 0; i < 3; ++i) {
             SetTimer(nullptr, 0, 150, closeModal);
             vp::runSettingsWindow(p.window_, p.instance_);
             MSG msg{};
@@ -267,6 +333,33 @@ struct PlayerUiProbe {
             check(!PeekMessageW(&msg, nullptr, WM_QUIT, WM_QUIT, PM_NOREMOVE),
                   "closing render leaves main message loop alive");
         }
+        check(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= gdiBefore + 2,
+              "reopening modal windows does not leak GDI objects");
+        const std::string languageBefore = vp::currentLanguage();
+        SetTimer(nullptr, 0, 150, changeSettingsThenClose);
+        vp::runSettingsWindow(p.window_, p.instance_);
+        check(vp::currentLanguage() == languageBefore,
+              "closing settings with X restores unsaved language selection");
+        const DWORD thumbsBefore = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        {
+            vp::ThumbJob thumbs;
+            thumbs.start(source, 6, 1);
+            check(waitFor([&] { return thumbs.done(); }) && thumbs.count() == 1,
+                  "thumbnail job produces a real preview bitmap");
+        }
+        check(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= thumbsBefore,
+              "thumbnail destructor releases its preview bitmaps");
+        std::atomic<bool> cancelled{false};
+        int cancelledCode = 0;
+        std::thread child([&] {
+            cancelledCode = vp::runHidden(vp::quoteArgument(vp::ffmpegPath()) +
+                L" -v error -nostdin -re -f lavfi -i anullsrc -f null -", nullptr, 10000, &cancelled);
+        });
+        Sleep(100);
+        const ULONGLONG cancelAt = GetTickCount64();
+        cancelled.store(true); child.join();
+        check(cancelledCode != 0 && GetTickCount64() - cancelAt < 1000,
+              "cancelling a running media analysis returns in under one second");
         vp::RenderJob many;
         many.source=source; many.duration=6; many.sourceWidth=640; many.sourceHeight=360;
         many.segments={{0,6}}; many.tracks.resize(40);

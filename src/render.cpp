@@ -393,6 +393,7 @@ private:
 
     HWND window_ = nullptr;
     theme::Fonts fonts_;
+    theme::BackBuffer buffer_;
     POINT mouse_{};
 
     Hit presetChip_, presetSave_, presetDelete_;
@@ -1131,7 +1132,7 @@ void RenderWindow::start() {
             const std::wstring probe = quoteArgument(ffmpegPath()) +
                 L" -hide_banner -nostdin -f lavfi -i color=s=1920x1080:r=30 -frames:v 1 -c:v " +
                 widenAscii(kEncoders[renderPreset.encoder].name) + L" -f null -";
-            if (runHidden(probe, &diagnostic, 10000) != 0) {
+            if (runHidden(probe, &diagnostic, 10000, &cancel_) != 0 && !cancel_.load()) {
                 RenderPreset fallback = renderPreset;
                 fallback.encoder = renderPreset.encoder == 0 ? 3 : 4;
                 fallback.speedPreset = 2;
@@ -1266,6 +1267,8 @@ void RenderWindow::tick() {
     // A member rather than a static: a second export in the same session would
     // otherwise inherit the first one's idea of whether it had finished.
     const bool now = running_.load();
+    const std::wstring previousStatus = status_;
+    const bool finished = wasRunning_ && !now;
     if (wasRunning_ && !now) {
         if (worker_.joinable()) worker_.join();
         if (succeeded_.load()) {
@@ -1284,7 +1287,7 @@ void RenderWindow::tick() {
         _snwprintf_s(s, _TRUNCATE, tr(L"rendering\x2026  %d %%"), percent_.load());
         status_ = s;
     }
-    InvalidateRect(window_, nullptr, FALSE);
+    if (finished || status_ != previousStatus) InvalidateRect(window_, nullptr, FALSE);
 }
 
 LRESULT CALLBACK RenderWindow::proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
@@ -1304,14 +1307,9 @@ LRESULT CALLBACK RenderWindow::proc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
             if (self) {
                 RECT client{};
                 GetClientRect(hwnd, &client);
-                HDC mem = CreateCompatibleDC(dc);
-                HBITMAP bmp = CreateCompatibleBitmap(dc, client.right, client.bottom);
-                HGDIOBJ old = SelectObject(mem, bmp);
+                HDC mem = self->buffer_.acquire(dc, client.right, client.bottom);
                 self->paint(mem);
-                BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
-                SelectObject(mem, old);
-                DeleteObject(bmp);
-                DeleteDC(mem);
+                if (mem != dc) BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
             }
             EndPaint(hwnd, &ps);
             return 0;
@@ -1379,7 +1377,7 @@ bool RenderWindow::run(HWND owner, HINSTANCE instance) {
     cls.lpfnWndProc = &RenderWindow::proc;
     cls.hInstance = instance;
     cls.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    cls.hbrBackground = CreateSolidBrush(kBack);
+    cls.hbrBackground = static_cast<HBRUSH>(GetStockObject(NULL_BRUSH));
     cls.lpszClassName = L"VideoPlayerCppRender";
     RegisterClassExW(&cls);
 
@@ -1414,6 +1412,7 @@ bool RenderWindow::run(HWND owner, HINSTANCE instance) {
         }
     }
     if (message.message == WM_QUIT) PostQuitMessage(static_cast<int>(message.wParam));
+    if (!closed_ && IsWindow(window_)) DestroyWindow(window_);
 
     EnableWindow(owner, TRUE);
     SetForegroundWindow(owner);

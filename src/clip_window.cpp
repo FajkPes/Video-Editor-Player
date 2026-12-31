@@ -98,6 +98,7 @@ private:
     HWND window_ = nullptr, edit_ = nullptr;
     std::wstring* textTarget_ = nullptr;
     Fonts fonts_;
+    BackBuffer buffer_;
     POINT mouse_{};
     int dragRow_ = -1;
     bool saved_ = false, extraPressed_ = false, closed_ = false;
@@ -469,14 +470,9 @@ LRESULT CALLBACK Sheet::proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             if (self) {
                 RECT client{};
                 GetClientRect(hwnd, &client);
-                HDC mem = CreateCompatibleDC(dc);
-                HBITMAP bmp = CreateCompatibleBitmap(dc, client.right, client.bottom);
-                HGDIOBJ old = SelectObject(mem, bmp);
+                HDC mem = self->buffer_.acquire(dc, client.right, client.bottom);
                 self->paint(mem);
-                BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
-                SelectObject(mem, old);
-                DeleteObject(bmp);
-                DeleteDC(mem);
+                if (mem != dc) BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
             }
             EndPaint(hwnd, &ps);
             return 0;
@@ -533,13 +529,14 @@ bool Sheet::run(HWND owner, HINSTANCE instance) {
     cls.lpfnWndProc = &Sheet::proc;
     cls.hInstance = instance;
     cls.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    cls.hbrBackground = CreateSolidBrush(kBack);
+    cls.hbrBackground = static_cast<HBRUSH>(GetStockObject(NULL_BRUSH));
     cls.lpszClassName = L"VideoPlayerCppSheet";
     RegisterClassExW(&cls);
 
     // Never taller than the screen it has to appear on.
-    RECT work{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor);
+    const RECT work = monitor.rcWork;
     const int room = std::max(320, static_cast<int>((work.bottom - work.top) * 0.88));
     viewHeight_ = std::min(bottom_, room);
     layout();
@@ -589,6 +586,7 @@ bool Sheet::run(HWND owner, HINSTANCE instance) {
         }
     }
     if (message.message == WM_QUIT) PostQuitMessage(static_cast<int>(message.wParam));
+    if (!closed_ && IsWindow(window_)) DestroyWindow(window_);
 
     EnableWindow(owner, TRUE);
     SetForegroundWindow(owner);

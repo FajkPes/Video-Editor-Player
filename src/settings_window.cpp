@@ -50,6 +50,7 @@ private:
 
     HWND window_ = nullptr;
     theme::Fonts fonts_;
+    theme::BackBuffer buffer_;
     POINT mouse_{};
 
     Settings work_;                 // edited here, copied back only on Ulozit
@@ -66,6 +67,8 @@ private:
     Hit forgetPositions_, clearPresets_;
     Hit save_, cancel_;
     int bottom_ = 0;
+    int scroll_ = 0;
+    bool positionsCleared_ = false;
 };
 
 void SettingsWindow::layout() {
@@ -112,6 +115,8 @@ void SettingsWindow::paint(HDC dc) {
     RECT client{};
     GetClientRect(window_, &client);
     fill(dc, client, kBack);
+    ScopedDc drawing(dc);
+    SetViewportOrgEx(dc, 0, -scroll_, nullptr);
 
     const int left = 26;
     const int right = kWidth - 26;
@@ -233,6 +238,7 @@ void SettingsWindow::paint(HDC dc) {
 }
 
 void SettingsWindow::onDown(POINT p) {
+    p.y += scroll_;
     mouse_ = p;
     if (languageChip_.has(p)) {
         if (!languages_.empty()) {
@@ -285,6 +291,7 @@ void SettingsWindow::onDown(POINT p) {
         work_.thumbMode = kModeKeys[(modeIndex(work_.thumbMode) + 1) % 3];
     } else if (forgetPositions_.has(p)) {
         work_.positions.clear();
+        positionsCleared_ = true;
     } else if (clearPresets_.has(p)) {
         work_.audioPresets.clear();
         work_.videoPresets.clear();
@@ -292,6 +299,7 @@ void SettingsWindow::onDown(POINT p) {
     } else if (save_.has(p)) {
         // Copied back wholesale. The live settings hold nothing this window
         // does not, so there is no field to lose by replacing all of them.
+        if (!positionsCleared_) work_.positions = settings().positions;
         settings() = work_;
         changed_ = true;
         DestroyWindow(window_);
@@ -326,14 +334,9 @@ LRESULT CALLBACK SettingsWindow::proc(HWND hwnd, UINT message, WPARAM w, LPARAM 
             if (self) {
                 RECT client{};
                 GetClientRect(hwnd, &client);
-                HDC mem = CreateCompatibleDC(dc);
-                HBITMAP bmp = CreateCompatibleBitmap(dc, client.right, client.bottom);
-                HGDIOBJ old = SelectObject(mem, bmp);
+                HDC mem = self->buffer_.acquire(dc, client.right, client.bottom);
                 self->paint(mem);
-                BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
-                SelectObject(mem, old);
-                DeleteObject(bmp);
-                DeleteDC(mem);
+                if (mem != dc) BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
             }
             EndPaint(hwnd, &ps);
             return 0;
@@ -343,12 +346,25 @@ LRESULT CALLBACK SettingsWindow::proc(HWND hwnd, UINT message, WPARAM w, LPARAM 
             return 0;
         case WM_MOUSEMOVE:
             if (self) {
-                self->mouse_ = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                self->mouse_ = {GET_X_LPARAM(l), GET_Y_LPARAM(l) + self->scroll_};
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         case WM_KEYDOWN:
             if (w == VK_ESCAPE) DestroyWindow(hwnd);
+            else if (w == VK_HOME || w == VK_END || w == VK_NEXT || w == VK_PRIOR)
+                SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0,
+                    (w == VK_HOME || w == VK_PRIOR ? 1 : -1) *
+                    (w == VK_HOME || w == VK_END ? 120 * 100 : 120 * 6)), 0);
+            return 0;
+        case WM_MOUSEWHEEL:
+            if (self) {
+                RECT client{}; GetClientRect(hwnd, &client);
+                self->scroll_ = std::clamp(self->scroll_ - GET_WHEEL_DELTA_WPARAM(w) * 60 / WHEEL_DELTA,
+                    0, std::max(0, self->bottom_ - static_cast<int>(client.bottom)));
+                self->mouse_ = {-1,-1};
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
         case WM_DESTROY:
             if (self) self->closed_ = true;
@@ -378,21 +394,25 @@ bool SettingsWindow::run(HWND owner, HINSTANCE instance) {
     cls.lpfnWndProc = &SettingsWindow::proc;
     cls.hInstance = instance;
     cls.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    cls.hbrBackground = CreateSolidBrush(kBack);
+    cls.hbrBackground = static_cast<HBRUSH>(GetStockObject(NULL_BRUSH));
     cls.lpszClassName = L"VideoPlayerCppSettings";
     RegisterClassExW(&cls);
 
     RECT frame{0, 0, kWidth, bottom_};
     AdjustWindowRect(&frame, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE);
     const int width = frame.right - frame.left;
-    const int height = frame.bottom - frame.top;
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor);
+    const RECT work = monitor.rcWork;
+    const int height = std::min(static_cast<int>(frame.bottom - frame.top),
+                                std::max(1, static_cast<int>(work.bottom - work.top) - 24));
 
     RECT ownerRect{};
     GetWindowRect(owner, &ownerRect);
     window_ = CreateWindowExW(WS_EX_DLGMODALFRAME, cls.lpszClassName, tr(L"Settings"),
                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-                              (ownerRect.left + ownerRect.right - width) / 2,
-                              std::max<LONG>(40, (ownerRect.top + ownerRect.bottom - height) / 2),
+                              std::clamp<LONG>((ownerRect.left + ownerRect.right - width) / 2, work.left, std::max(work.left,work.right-width)),
+                              std::clamp<LONG>((ownerRect.top + ownerRect.bottom - height) / 2, work.top, std::max(work.top,work.bottom-height)),
                               width, height, owner, nullptr, instance, this);
     if (!window_) { fonts_.destroy(); return false; }
 
@@ -405,6 +425,8 @@ bool SettingsWindow::run(HWND owner, HINSTANCE instance) {
         DispatchMessageW(&message);
     }
     if (message.message == WM_QUIT) PostQuitMessage(static_cast<int>(message.wParam));
+    if (!closed_ && IsWindow(window_)) DestroyWindow(window_);
+    if (!changed_) loadLanguage(settings().language);
 
     EnableWindow(owner, TRUE);
     SetForegroundWindow(owner);
